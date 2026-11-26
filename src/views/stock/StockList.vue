@@ -51,7 +51,7 @@ function handleSizeChange(size: number) {
 
 function goDetail(row: StockBasicInfo) {
   router.push({
-    path: `/stock/detail/${row.stockId}`,
+    path: `/quote/${row.stockId}`,
     query: { from: 'list', keyword: keyword.value || undefined, page: String(currentPage.value) },
   })
 }

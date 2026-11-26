@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { clearAuth, getUser } from './auth/session'
+import { clearAuth, getUser, isAdmin } from './auth/session'
 import { logoutApi } from './api/auth'
 
 const route = useRoute()
@@ -10,10 +10,11 @@ const router = useRouter()
 const activeMenu = ref(route.path)
 const user = ref(getUser())
 const isLoginPage = computed(() => route.path === '/login')
+const showBacktestMenu = computed(() => isAdmin())
 
 watch([() => route.path, () => route.query], ([path]) => {
   user.value = getUser()
-  if (path.startsWith('/stock/detail')) {
+  if (path.startsWith('/quote/') || path.startsWith('/stock/detail')) {
     const from = route.query.from
     activeMenu.value = from === 'pool' ? '/forecast/pool' : from === 'desk' ? '/trade/desk' : '/stock/list'
   } else if (path.startsWith('/backtest/')) {
@@ -52,7 +53,7 @@ async function onLogout() {
         <el-menu-item index="/stock/list">股票列表</el-menu-item>
         <el-menu-item index="/forecast/pool">每周精选</el-menu-item>
         <el-menu-item index="/trade/desk">交易台</el-menu-item>
-        <el-menu-item index="/backtest/list">量化回测</el-menu-item>
+        <el-menu-item v-if="showBacktestMenu" index="/backtest/list">量化回测</el-menu-item>
         <el-menu-item index="/explore">流水问数</el-menu-item>
         <el-sub-menu index="/finance">
           <template #title>财报管理</template>

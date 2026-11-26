@@ -27,6 +27,11 @@ export function isLoggedIn(): boolean {
   return !!getToken()
 }
 
+export function isAdmin(): boolean {
+  const u = getUser()
+  return !!u && String(u.role).toUpperCase() === 'ADMIN'
+}
+
 export function saveAuth(profile: AuthProfile, token: string) {
   localStorage.setItem(TOKEN_KEY, token)
   localStorage.setItem(USER_KEY, JSON.stringify({ username: profile.username, role: profile.role }))

@@ -154,7 +154,7 @@ async function loadSidebar() {
 
 async function switchStock(item: SidebarItem) {
   if (item.stockId === stockId.value) return
-  await router.replace({ path: '/stock/detail/' + item.stockId, query: { ...route.query } })
+  await router.replace({ path: '/quote/' + item.stockId, query: { ...route.query } })
 }
 
 async function focusActiveSidebarItem() {

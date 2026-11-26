@@ -47,6 +47,72 @@ const tunnelStartInput = ref('')
 const tunnelActive = computed(() => !!tunnel.value?.active)
 const asOfLabel = computed(() => tunnel.value?.asOfDate || overview.value?.asOfDate || '-')
 
+const WEEKDAY_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+
+function parseYmd(s?: string | null): Date | null {
+  if (!s || s === '-') return null
+  const m = String(s).substring(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (!m) return null
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
+  return Number.isNaN(d.getTime()) ? null : d
+}
+
+/** 模拟当前日是周几 */
+const asOfWeekday = computed(() => {
+  const d = parseYmd(asOfLabel.value)
+  return d ? WEEKDAY_CN[d.getDay()] : ''
+})
+
+/**
+ * 自隧道开启日到模拟当前日已过完整周数（按自然日 / 7 向下取整）。
+ * 开启当天为「已过 0 周」。
+ */
+const tunnelWeeksElapsed = computed(() => {
+  const start = parseYmd(tunnel.value?.startDate || tunnelStartInput.value)
+  const asOf = parseYmd(asOfLabel.value)
+  if (!start || !asOf) return null
+  const ms = asOf.getTime() - start.getTime()
+  if (ms < 0) return 0
+  return Math.floor(ms / (7 * 24 * 60 * 60 * 1000))
+})
+
+const asOfMetricSub = computed(() => {
+  if (!tunnelActive.value || tunnelWeeksElapsed.value == null) return ''
+  const start = (tunnel.value?.startDate || tunnelStartInput.value || '').substring(0, 10)
+  return start
+    ? `自 ${start} 起已过 ${tunnelWeeksElapsed.value} 周`
+    : `已过 ${tunnelWeeksElapsed.value} 周`
+})
+
+/** 模拟日星期：0日…5五…6六；非隧道为 -1 */
+const asOfDow = computed(() => {
+  if (!tunnelActive.value) return -1
+  const d = parseYmd(asOfLabel.value)
+  return d ? d.getDay() : -1
+})
+const isSimFriday = computed(() => asOfDow.value === 5)
+const isSimMonday = computed(() => asOfDow.value === 1)
+
+/** 隧道日内操作引导（周五双判 / 周一推进） */
+const dayGuide = computed(() => {
+  if (!tunnelActive.value) return null
+  if (isSimFriday.value) {
+    return {
+      kind: 'friday' as const,
+      title: '今日周五 · 双判日',
+      text: '① 看右侧持仓距 MA20，决定是否卖出  ② 在左侧股票池选股并生成意向',
+    }
+  }
+  if (isSimMonday.value) {
+    return {
+      kind: 'monday' as const,
+      title: '今日周一 · 开盘日',
+      text: '有意向可「按开盘买入」；本周评估请点「跳到周五」',
+    }
+  }
+  return null
+})
+
 /** 隧道模式下只展示 ≤ 模拟当前日 的股票池周 */
 const visibleWeeks = computed(() => {
   if (!tunnelActive.value || !tunnel.value?.asOfDate) return weeks.value
@@ -490,7 +556,8 @@ function openDeskStockDetail(stockId: string) {
     ? (tunnel.value?.asOfDate || asOfLabel.value)
     : ''
   if (asOf && asOf !== '-') q.asOf = String(asOf).substring(0, 10)
-  const href = router.resolve({ path: '/stock/detail/' + stockId, query: q }).href
+  // 使用 /quote/*，避免与后端 /stock/** 路径冲突（新标签整页请求打到 API 会 401）
+  const href = router.resolve({ path: '/quote/' + stockId, query: q }).href
   window.open(href, '_blank')
 }
 
@@ -558,7 +625,8 @@ onUnmounted(() => {
         <el-button class="btn-tone btn-tone--accent" :disabled="tunnelActive" @click="handleEnterTunnel">进入时光隧道</el-button>
         <el-button
           v-if="tunnelActive"
-          class="btn-tone btn-tone--accent"
+          class="btn-tone"
+          :class="isSimMonday ? 'btn-guide btn-guide--friday-jump' : 'btn-tone--accent'"
           :disabled="!tunnelActive"
           @click="handleJumpAnchor('friday')"
         >跳到周五</el-button>
@@ -570,13 +638,23 @@ onUnmounted(() => {
         >跳到下周一</el-button>
         <el-button class="btn-tone btn-tone--warn" :disabled="!tunnelActive" @click="handleExitTunnel">退出隧道</el-button>
       </div>
+      <div v-if="dayGuide" class="day-guide" :class="'day-guide--' + dayGuide.kind">
+        <strong>{{ dayGuide.title }}</strong>
+        <span>{{ dayGuide.text }}</span>
+      </div>
     </el-card>
 
     <el-row :gutter="12" style="margin-bottom:12px">
       <el-col :xs="24" :sm="6">
         <el-card shadow="never" class="metric-card">
           <div class="metric-label">{{ tunnelActive ? '模拟当前日' : '累计收益率' }}</div>
-          <div v-if="tunnelActive" class="metric-value">{{ asOfLabel }}</div>
+          <template v-if="tunnelActive">
+            <div class="metric-value metric-value--date">
+              {{ String(asOfLabel).substring(0, 10) }}
+              <span v-if="asOfWeekday" class="metric-weekday">{{ asOfWeekday }}</span>
+            </div>
+            <div v-if="asOfMetricSub" class="metric-sub">{{ asOfMetricSub }}</div>
+          </template>
           <div v-else class="metric-value" :class="Number(overview?.returnPct) >= 0 ? 'num-up' : 'num-down'">
             {{ fmt(overview?.returnPct) }}%
           </div>
@@ -614,10 +692,16 @@ onUnmounted(() => {
 
     <el-row :gutter="12">
       <el-col :xs="24" :lg="12">
-        <el-card shadow="never" style="margin-bottom:12px">
+        <el-card
+          shadow="never"
+          class="desk-panel"
+          :class="{ 'desk-panel--guide-pick': isSimFriday }"
+          style="margin-bottom:12px"
+        >
           <template #header>
             <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap">
               <span>本周股票池</span>
+              <span v-if="isSimFriday" class="guide-badge">周五选股</span>
               <el-select v-model="selectedWeek" placeholder="选择周" style="width:160px" filterable>
                 <el-option v-for="w in visibleWeeks" :key="w" :label="w" :value="w" />
               </el-select>
@@ -659,9 +743,17 @@ onUnmounted(() => {
           </el-table>
 
           <div class="pool-actions">
-            <el-button class="btn-tone" @click="handleCreateIntents">生成意向</el-button>
+            <el-button
+              class="btn-tone"
+              :class="{ 'btn-guide btn-guide--intent': isSimFriday }"
+              @click="handleCreateIntents"
+            >生成意向</el-button>
             <el-button class="btn-tone" @click="handleAllocate">重算仓位</el-button>
-            <el-button class="btn-tone btn-tone--solid" @click="handleBuy">按开盘买入</el-button>
+            <el-button
+              class="btn-tone btn-tone--solid"
+              :class="{ 'btn-guide btn-guide--buy': isSimMonday }"
+              @click="handleBuy"
+            >按开盘买入</el-button>
           </div>
 
           <el-divider content-position="left">本周意向明细</el-divider>
@@ -688,12 +780,21 @@ onUnmounted(() => {
       </el-col>
 
       <el-col :xs="24" :lg="12">
-        <el-card shadow="never" style="margin-bottom:12px">
+        <el-card
+          shadow="never"
+          class="desk-panel"
+          :class="{ 'desk-panel--guide-sell': isSimFriday }"
+          style="margin-bottom:12px"
+        >
           <template #header>
-            <span>持仓与风险监控</span>
+            <div class="panel-head-row">
+              <span>持仓与风险监控</span>
+              <span v-if="isSimFriday" class="guide-badge guide-badge--sell">周五看 MA20 · 决定卖出</span>
+            </div>
           </template>
           <el-table
             class="monitor-table"
+            :class="{ 'monitor-table--friday': isSimFriday }"
             :data="monitorRows"
             size="small"
             max-height="320"
@@ -710,9 +811,11 @@ onUnmounted(() => {
             <el-table-column label="信号" min-width="56">
               <template #default="{ row }">{{ row.signalPrice == null ? '-' : fmt(row.signalPrice) }}</template>
             </el-table-column>
-            <el-table-column label="距MA20" min-width="64">
+            <el-table-column label="距MA20" min-width="72" class-name="col-ma20">
               <template #default="{ row }">
-                {{ row.distToMa20Pct == null ? '-' : fmt(row.distToMa20Pct) + '%' }}
+                <span class="ma20-cell" :class="{ 'ma20-cell--focus': isSimFriday }">
+                  {{ row.distToMa20Pct == null ? '-' : fmt(row.distToMa20Pct) + '%' }}
+                </span>
               </template>
             </el-table-column>
             <el-table-column label="盈亏%" min-width="56">
@@ -729,7 +832,12 @@ onUnmounted(() => {
             </el-table-column>
             <el-table-column label="操作" min-width="92" align="center">
               <template #default="{ row }">
-                <button type="button" class="text-action" @click="handleSell(row)">卖出</button>
+                <button
+                  type="button"
+                  class="text-action"
+                  :class="{ 'text-action--sell-guide': isSimFriday }"
+                  @click="handleSell(row)"
+                >卖出</button>
                 <button type="button" class="text-action" @click="openDeskStockDetail(row.stockId)">详情</button>
               </template>
             </el-table-column>
@@ -841,6 +949,24 @@ onUnmounted(() => {
   letter-spacing: 0.02em;
   font-variant-numeric: tabular-nums;
 }
+.metric-value--date {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 18px;
+}
+.metric-weekday {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--accent, #8b6914);
+}
+.metric-sub {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink-soft);
+  letter-spacing: 0.02em;
+}
 .metric-card--inline {
   display: flex;
   align-items: baseline;
@@ -927,6 +1053,103 @@ onUnmounted(() => {
   --el-button-hover-border-color: #8b4513;
   --el-button-hover-text-color: #5a3214;
 }
+.day-guide {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  align-items: baseline;
+  font-size: 13px;
+}
+.day-guide strong {
+  font-weight: 700;
+}
+.day-guide--friday {
+  background: rgba(232, 72, 72, 0.12);
+  border: 1px solid rgba(232, 72, 72, 0.45);
+  color: #8a3030;
+}
+.day-guide--monday {
+  background: rgba(212, 168, 75, 0.12);
+  border: 1px solid rgba(212, 168, 75, 0.4);
+  color: #6a5210;
+}
+.guide-badge {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 3px;
+  background: rgba(232, 72, 72, 0.16);
+  color: #c43c3c;
+  border: 1px solid rgba(232, 72, 72, 0.4);
+}
+.guide-badge--sell {
+  background: rgba(232, 72, 72, 0.22);
+}
+.panel-head-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.desk-panel--guide-pick {
+  border: 2px solid #e84848 !important;
+  box-shadow: 0 0 0 3px rgba(232, 72, 72, 0.22);
+}
+.desk-panel--guide-sell {
+  border: 2px solid #e84848 !important;
+  box-shadow: 0 0 0 3px rgba(232, 72, 72, 0.2);
+}
+.btn-guide {
+  animation: guide-pulse 1.6s ease-in-out infinite;
+  font-weight: 700 !important;
+}
+.btn-guide--intent {
+  --el-button-bg-color: #e84848 !important;
+  --el-button-border-color: #c03030 !important;
+  --el-button-text-color: #fff !important;
+  --el-button-hover-bg-color: #f05858 !important;
+  --el-button-hover-border-color: #e84848 !important;
+  --el-button-hover-text-color: #fff !important;
+}
+.btn-guide--friday-jump {
+  --el-button-bg-color: #d4a84b !important;
+  --el-button-border-color: #b89030 !important;
+  --el-button-text-color: #1a1410 !important;
+  --el-button-hover-bg-color: #e0b85a !important;
+  --el-button-hover-border-color: #d4a84b !important;
+  --el-button-hover-text-color: #1a1410 !important;
+}
+.btn-guide--buy {
+  --el-button-bg-color: #3d9a6a !important;
+  --el-button-border-color: #2d7a52 !important;
+  --el-button-text-color: #fff !important;
+  --el-button-hover-bg-color: #48aa78 !important;
+  --el-button-hover-border-color: #3d9a6a !important;
+  --el-button-hover-text-color: #fff !important;
+}
+.ma20-cell--focus {
+  font-weight: 700;
+  color: #e84848;
+  padding: 1px 4px;
+  border-radius: 2px;
+  background: rgba(232, 72, 72, 0.16);
+}
+.monitor-table--friday :deep(th.col-ma20),
+.monitor-table--friday :deep(td.col-ma20) {
+  background: rgba(232, 72, 72, 0.12) !important;
+}
+.text-action--sell-guide {
+  color: #e84848 !important;
+  font-weight: 700;
+  text-decoration-thickness: 2px;
+}
+@keyframes guide-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(232, 72, 72, 0.55); }
+  50% { box-shadow: 0 0 0 7px rgba(232, 72, 72, 0); }
+}
 .pool-table :deep(.el-table__body tr) {
   cursor: pointer;
 }
@@ -971,85 +1194,171 @@ onUnmounted(() => {
   z-index: 0;
   border-radius: 12px;
   background:
-    radial-gradient(ellipse at center, transparent 28%, rgba(40, 22, 8, 0.55) 100%),
-    repeating-linear-gradient(
-      115deg,
-      rgba(120, 72, 28, 0.08) 0 2px,
-      transparent 2px 10px
-    );
+    radial-gradient(ellipse at 50% 0%, rgba(232, 72, 72, 0.08) 0%, transparent 42%),
+    radial-gradient(ellipse at center, transparent 35%, rgba(0, 0, 0, 0.45) 100%);
   animation: tunnel-pulse 4.5s ease-in-out infinite;
 }
+/* 隧道暗色：衬托周五红色引导 */
 .trade-desk--tunnel {
+  --ink: #e8e0d4;
+  --ink-soft: #b8aea0;
+  --ink-mute: #8a8278;
+  --line: #3d3630;
+  --panel: #241f1c;
+  --up: #ff6b5a;
+  --down: #5dcea0;
+  --accent: #d4a84b;
+  --guide: #e84848;
   isolation: isolate;
   overflow: hidden;
   padding: 8px 4px 16px;
   border-radius: 12px;
-  font-family: "Songti SC", "STSong", "Noto Serif SC", "SimSun", serif;
+  color: var(--ink);
+  font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
 }
 .trade-desk--tunnel > *:not(.tunnel-veil) {
   position: relative;
   z-index: 1;
 }
 .trade-desk--tunnel .tunnel-panel--active {
-  background: linear-gradient(145deg, #f3e0c2 0%, #e8cfa8 48%, #d9b888 100%);
-  border: 1px solid #a67c52;
-  box-shadow: inset 0 0 0 1px rgba(255, 248, 230, 0.55), 0 8px 24px rgba(70, 40, 10, 0.18);
+  background: linear-gradient(145deg, #2c2622 0%, #1e1a17 100%);
+  border: 1px solid #4a423a;
+  box-shadow: inset 0 0 0 1px rgba(212, 168, 75, 0.12), 0 8px 24px rgba(0, 0, 0, 0.35);
 }
 .trade-desk--tunnel .tunnel-label {
-  color: #5a3214;
+  color: #d4a84b;
   letter-spacing: 0.08em;
 }
 .trade-desk--tunnel :deep(.el-card) {
-  background: rgba(255, 246, 228, 0.88);
-  border: 1px solid #c49a6c;
-  color: #3b2412;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--ink);
 }
 .trade-desk--tunnel :deep(.el-card__header) {
-  border-bottom-color: #d2b48c;
-  color: #4a2f16;
+  border-bottom-color: var(--line);
+  color: #d4a84b;
 }
 .trade-desk--tunnel :deep(.el-table) {
   --el-table-bg-color: transparent;
   --el-table-tr-bg-color: transparent;
-  --el-table-header-bg-color: rgba(210, 170, 110, 0.35);
-  --el-table-row-hover-bg-color: rgba(180, 120, 60, 0.16);
-  --el-table-text-color: #3b2412;
-  --el-table-header-text-color: #5a3a1c;
-  --el-table-border-color: #d2b48c;
+  --el-table-header-bg-color: rgba(212, 168, 75, 0.1);
+  --el-table-row-hover-bg-color: rgba(232, 72, 72, 0.08);
+  --el-table-text-color: var(--ink);
+  --el-table-header-text-color: var(--ink-soft);
+  --el-table-border-color: var(--line);
+}
+.trade-desk--tunnel :deep(.el-divider__text) {
+  background: var(--panel);
+  color: var(--ink-soft);
+}
+.trade-desk--tunnel :deep(.el-input__wrapper),
+.trade-desk--tunnel :deep(.el-select__wrapper) {
+  background-color: #1a1614 !important;
+  box-shadow: 0 0 0 1px #4a423a inset !important;
+}
+.trade-desk--tunnel :deep(.el-input__inner),
+.trade-desk--tunnel :deep(.el-select__placeholder),
+.trade-desk--tunnel :deep(.el-select__selected-item) {
+  color: var(--ink) !important;
+}
+.trade-desk--tunnel .btn-tone {
+  --el-button-bg-color: #322c28;
+  --el-button-border-color: #5a5048;
+  --el-button-text-color: #e8e0d4;
+  --el-button-hover-bg-color: #3e3630;
+  --el-button-hover-border-color: #d4a84b;
+  --el-button-hover-text-color: #fff;
+  --el-button-disabled-bg-color: #2a2522;
+  --el-button-disabled-border-color: #3d3630;
+  --el-button-disabled-text-color: #6a6258;
+}
+.trade-desk--tunnel .btn-tone--accent {
+  --el-button-bg-color: #3a3228;
+  --el-button-border-color: #d4a84b;
+  --el-button-text-color: #d4a84b;
+}
+.trade-desk--tunnel .btn-tone--solid {
+  --el-button-bg-color: #d4a84b;
+  --el-button-border-color: #b89030;
+  --el-button-text-color: #1a1410;
+  --el-button-hover-bg-color: #e0b85a;
+  --el-button-hover-text-color: #1a1410;
+}
+.trade-desk--tunnel .btn-tone--warn {
+  --el-button-bg-color: #3a2824;
+  --el-button-border-color: #8a5048;
+  --el-button-text-color: #e8a090;
+}
+.trade-desk--tunnel .day-guide--friday {
+  background: rgba(232, 72, 72, 0.18);
+  border-color: #e84848;
+  color: #ffc8c0;
+}
+.trade-desk--tunnel .day-guide--friday strong {
+  color: #ff6b5a;
+}
+.trade-desk--tunnel .day-guide--monday {
+  background: rgba(212, 168, 75, 0.14);
+  border-color: #d4a84b;
+  color: #e8d9a8;
+}
+.trade-desk--tunnel .guide-badge {
+  background: rgba(232, 72, 72, 0.25);
+  color: #ff8a7a;
+  border-color: #e84848;
+}
+.trade-desk--tunnel .desk-panel--guide-pick,
+.trade-desk--tunnel .desk-panel--guide-sell {
+  background: #2a1c1a !important;
+  border-color: #e84848 !important;
+  box-shadow: 0 0 0 3px rgba(232, 72, 72, 0.28), 0 0 24px rgba(232, 72, 72, 0.18) !important;
+}
+.trade-desk--tunnel .ma20-cell--focus {
+  color: #ff6b5a;
+  background: rgba(232, 72, 72, 0.22);
+}
+.trade-desk--tunnel .text-action {
+  color: #d4a84b;
+}
+.trade-desk--tunnel .text-action--sell-guide {
+  color: #ff6b5a !important;
+}
+.trade-desk--tunnel .metric-weekday {
+  color: #d4a84b;
 }
 @keyframes tunnel-pulse {
-  0%, 100% { opacity: 0.82; }
+  0%, 100% { opacity: 0.75; }
   50% { opacity: 1; }
 }
 </style>
 
-<!-- 整页穿越画风：影响壳层主背景 -->
+<!-- 整页穿越画风：暗色壳层，衬托红色操作引导 -->
 <style>
 html.nb-time-tunnel,
 body.nb-time-tunnel {
   background:
-    radial-gradient(ellipse at 50% -10%, #5c3a1e 0%, transparent 55%),
-    linear-gradient(180deg, #2a1810 0%, #4a2e18 35%, #c4a574 100%) !important;
+    radial-gradient(ellipse at 50% -10%, #3a2018 0%, transparent 50%),
+    linear-gradient(180deg, #0e0c0b 0%, #1a1614 45%, #241c18 100%) !important;
 }
 body.nb-time-tunnel .el-main {
   background:
-    linear-gradient(180deg, rgba(42, 24, 16, 0.2), rgba(196, 165, 116, 0.35)),
-    repeating-linear-gradient(
-      0deg,
-      rgba(80, 45, 18, 0.04) 0 1px,
-      transparent 1px 7px
-    ),
-    #e8d3ad !important;
+    linear-gradient(180deg, rgba(14, 12, 11, 0.4), rgba(36, 28, 24, 0.5)),
+    #1a1614 !important;
   transition: background 0.5s ease;
 }
 body.nb-time-tunnel .el-header {
-  background: linear-gradient(90deg, #1a100a, #3b2412 40%, #1a100a) !important;
-  box-shadow: 0 2px 16px rgba(0, 0, 0, 0.45);
-  border-bottom: 1px solid #8b6914;
+  background: linear-gradient(90deg, #0a0908, #1e1814 40%, #0a0908) !important;
+  box-shadow: 0 2px 16px rgba(0, 0, 0, 0.55);
+  border-bottom: 1px solid #4a3a28;
 }
 body.nb-time-tunnel .el-header h2 {
-  color: #e8c989 !important;
+  color: #d4a84b !important;
   letter-spacing: 0.18em;
-  font-family: "Songti SC", "STSong", "Noto Serif SC", "SimSun", serif;
+}
+body.nb-time-tunnel .el-menu {
+  background: transparent !important;
+  --el-menu-text-color: #b8aea0;
+  --el-menu-hover-text-color: #d4a84b;
+  --el-menu-active-color: #ff6b5a;
 }
 </style>
