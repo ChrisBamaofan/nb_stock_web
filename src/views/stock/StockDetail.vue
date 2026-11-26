@@ -566,6 +566,57 @@ async function fetchStockInfo() {
   finally { loading.value = false }
 }
 
+/** YYYYMMDD / 时间戳 / Date → YYYY-MM-DD；无法识别则返回空串 */
+function toDateKey(raw: unknown): string {
+  if (raw == null || raw === '') return ''
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    // TDengine/前端偶发毫秒时间戳
+    const d = new Date(raw > 1e12 ? raw : raw * 1000)
+    if (!isNaN(d.getTime())) {
+      const y = d.getFullYear()
+      const m = String(d.getMonth() + 1).padStart(2, '0')
+      const day = String(d.getDate()).padStart(2, '0')
+      return `${y}-${m}-${day}`
+    }
+  }
+  const s = String(raw).trim()
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.substring(0, 10)
+  if (/^\d{8}$/.test(s)) return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`
+  return ''
+}
+
+/**
+ * 接口可能返回 { columns, rows: any[][] }（TDengine/REST），
+ * 也可能已是对象数组。统一成键值行，并把日期字段规范成 YYYY-MM-DD。
+ */
+function materializeReportRows(data: { columns?: string[]; rows?: any[] } | null | undefined): ReportRow[] {
+  const columns = data?.columns || []
+  const rawRows = data?.rows || []
+  const dateKeys = new Set(['ann_date', 'f_ann_date', 'end_date', 'report_date'])
+  return rawRows.map((row) => {
+    let obj: Record<string, any>
+    if (Array.isArray(row)) {
+      obj = {}
+      columns.forEach((col, i) => {
+        obj[col] = row[i]
+      })
+    } else if (row && typeof row === 'object') {
+      obj = { ...row }
+    } else {
+      obj = {}
+    }
+    for (const k of dateKeys) {
+      if (obj[k] != null && obj[k] !== '') {
+        const nk = toDateKey(obj[k])
+        if (nk) obj[k] = nk
+      }
+    }
+    // 图表/过滤统一用 end_date；个别源只有 report_date
+    if (!obj.end_date && obj.report_date) obj.end_date = obj.report_date
+    return obj as ReportRow
+  })
+}
+
 function normalizeReportRows(rows: ReportRow[]): ReportRow[] {
   const type1 = rows.filter((r) => String(r.report_type) === '1')
   return type1.length > 0 ? type1 : rows
@@ -573,10 +624,11 @@ function normalizeReportRows(rows: ReportRow[]): ReportRow[] {
 
 /** 隧道截止：公告日优先，否则报告期 end_date，均须 ≤ asOf */
 function reportVisibleAsOf(row: ReportRow, asOf: string): boolean {
-  const ann = String((row as any).ann_date || (row as any).f_ann_date || '').substring(0, 10)
-  const end = String((row as any).end_date || '').substring(0, 10)
-  if (/^\d{4}-\d{2}-\d{2}$/.test(ann)) return ann <= asOf
-  if (/^\d{4}-\d{2}-\d{2}$/.test(end)) return end <= asOf
+  const asOfKey = toDateKey(asOf) || String(asOf).substring(0, 10)
+  const ann = toDateKey((row as any).ann_date || (row as any).f_ann_date)
+  const end = toDateKey((row as any).end_date)
+  if (ann) return ann <= asOfKey
+  if (end) return end <= asOfKey
   return false
 }
 
@@ -586,7 +638,7 @@ async function fetchFinanceData(type: ReportType = activeReportType.value, force
   try {
     const { data: res } = await getReportList(stockId.value, type)
     if (res.code === 200) {
-      let rows = normalizeReportRows((res.data?.rows ?? []) as ReportRow[])
+      let rows = normalizeReportRows(materializeReportRows(res.data))
       if (tunnelAsOf.value) {
         rows = rows.filter((r) => reportVisibleAsOf(r, tunnelAsOf.value))
       }
@@ -626,16 +678,59 @@ function resetFinanceState() {
   bsMetric.value = ''
 }
 
-function quarterLabel(ed: string) { return ({ '0331': 'Q1', '0630': 'Q2', '0930': 'Q3', '1231': 'Q4' } as any)[ed.substring(4, 8)] || ed.substring(4, 8) }
-function buildCumIndex(rows: ReportRow[]) { const m = new Map<string, ReportRow>(); for (const r of rows) m.set(r.end_date, r); return m }
+/** end_date 统一按 YYYY-MM-DD；MMDD 用于季报/年报判断（兼容旧 YYYYMMDD） */
+function endDateMmdd(ed: string): string {
+  const k = toDateKey(ed) || String(ed || '')
+  if (/^\d{4}-\d{2}-\d{2}$/.test(k)) return k.slice(5, 7) + k.slice(8, 10)
+  if (/^\d{8}$/.test(k)) return k.slice(4, 8)
+  return ''
+}
+function isAnnualEndDate(ed: string): boolean {
+  return endDateMmdd(ed) === '1231'
+}
+function yearOfEndDate(ed: string): string {
+  const k = toDateKey(ed) || String(ed || '')
+  return k.substring(0, 4)
+}
+function makeEndDate(year: string | number, mmdd: string): string {
+  return `${year}-${mmdd.slice(0, 2)}-${mmdd.slice(2, 4)}`
+}
+function quarterLabel(ed: string) {
+  const mmdd = endDateMmdd(ed)
+  return ({ '0331': 'Q1', '0630': 'Q2', '0930': 'Q3', '1231': 'Q4' } as any)[mmdd] || mmdd
+}
+function buildCumIndex(rows: ReportRow[]) {
+  const m = new Map<string, ReportRow>()
+  for (const r of rows) {
+    const k = toDateKey(r.end_date) || r.end_date
+    if (k) m.set(k, r)
+  }
+  return m
+}
 const prevQSuffix: Record<string, string> = { '0630': '0331', '0930': '0630', '1231': '0930' }
 function getSingleQuarterRaw(endDate: string, metric: string, cumIdx: Map<string, ReportRow>, isCum: boolean): number | null {
-  const row = cumIdx.get(endDate); if (!row) return null; const val = Number(row[metric]); if (isNaN(val)) return null; if (!isCum) return val
-  const suffix = endDate.substring(4); if (suffix === '0331') return val; const ps = prevQSuffix[suffix]; if (!ps) return val
-  const prevRow = cumIdx.get(endDate.substring(0, 4) + ps); if (!prevRow) return val; const pv = Number(prevRow[metric]); return isNaN(pv) ? val : val - pv
+  const key = toDateKey(endDate) || endDate
+  const row = cumIdx.get(key)
+  if (!row) return null
+  const val = Number(row[metric])
+  if (isNaN(val)) return null
+  if (!isCum) return val
+  const suffix = endDateMmdd(key)
+  if (suffix === '0331') return val
+  const ps = prevQSuffix[suffix]
+  if (!ps) return val
+  const prevRow = cumIdx.get(makeEndDate(yearOfEndDate(key), ps))
+  if (!prevRow) return val
+  const pv = Number(prevRow[metric])
+  return isNaN(pv) ? val : val - pv
 }
 function calcYoy(c: number | null, p: number | null) { if (c == null || p == null || p === 0) return '-'; const pct = ((c - p) / Math.abs(p)) * 100; return (pct >= 0 ? '+' : '') + pct.toFixed(2) + '%' }
-function prevYearEndDate(ed: string) { return (parseInt(ed.substring(0, 4)) - 1) + ed.substring(4) }
+function prevYearEndDate(ed: string) {
+  const key = toDateKey(ed) || ed
+  const y = parseInt(yearOfEndDate(key), 10) - 1
+  const mmdd = endDateMmdd(key)
+  return makeEndDate(y, mmdd || '1231')
+}
 function toYi(val: any): number | null {
   if (val == null || val === '') return null
   const n = Number(val)
@@ -667,7 +762,8 @@ const chartOption = computed(() => {
   const isCum = activeReportType.value !== 'bs' && sorted.some((r) => String(r.report_type) === '1')
   const yearMap = new Map<string, ReportRow[]>()
   for (const row of sorted) {
-    const y = row.end_date.substring(0, 4)
+    const y = yearOfEndDate(row.end_date)
+    if (!y) continue
     if (!yearMap.has(y)) yearMap.set(y, [])
     yearMap.get(y)!.push(row)
   }
@@ -676,7 +772,7 @@ const chartOption = computed(() => {
     const qS = ['0331', '0630', '0930', '1231']
     for (const [y] of yearMap) {
       cats.push(y)
-      const vs = qS.map((s) => scaleMetric(metric, getSingleQuarterRaw(y + s, metric, cumIdx, isCum)))
+      const vs = qS.map((s) => scaleMetric(metric, getSingleQuarterRaw(makeEndDate(y, s), metric, cumIdx, isCum)))
       q1.push(vs[0]); q2.push(vs[1]); q3.push(vs[2]); q4.push(vs[3])
     }
     return markRaw({
@@ -690,7 +786,7 @@ const chartOption = computed(() => {
           for (const item of p) {
             const qi = qN.indexOf(item.seriesName)
             if (qi < 0) continue
-            const ed = year + qS[qi]
+            const ed = makeEndDate(year, qS[qi])
             const cur = getSingleQuarterRaw(ed, metric, cumIdx, isCum)
             const prev = getSingleQuarterRaw(prevYearEndDate(ed), metric, cumIdx, isCum)
             const yoy = calcYoy(cur, prev)
@@ -714,14 +810,15 @@ const chartOption = computed(() => {
       ],
     })
   }
-  const annualRows = sorted.filter((r) => r.end_date.endsWith('1231'))
-  const lnr = sorted.filter((r) => !r.end_date.endsWith('1231'))
+  // 注意：end_date 已规范为 YYYY-MM-DD，不能再用 endsWith('1231')
+  const annualRows = sorted.filter((r) => isAnnualEndDate(r.end_date))
+  const lnr = sorted.filter((r) => !isAnnualEndDate(r.end_date))
   const lq = lnr.length > 0 ? lnr[lnr.length - 1] : null
   const dRows = [...annualRows]
   if (lq) dRows.push(lq)
   const cats = dRows.map((r) => {
-    const y = r.end_date.substring(0, 4)
-    return r.end_date.endsWith('1231') ? y + '\n年报' : y + '\n' + quarterLabel(r.end_date) + '报'
+    const y = yearOfEndDate(r.end_date)
+    return isAnnualEndDate(r.end_date) ? y + '\n年报' : y + '\n' + quarterLabel(r.end_date) + '报'
   })
   const vals = dRows.map((r) => {
     const raw = Number(r[metric])
