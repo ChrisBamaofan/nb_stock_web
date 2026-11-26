@@ -1,5 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { isLoggedIn } from '../auth/session'
+import { isAdmin, isLoggedIn } from '../auth/session'
 
 const routes = [
   {
@@ -18,10 +18,19 @@ const routes = [
     component: () => import('../views/stock/StockList.vue'),
   },
   {
-    path: '/stock/detail/:stockId',
+    // 注意：勿用 /stock/detail/* —— 与后端 API /stock/** 前缀冲突。
+    // 外网同源反代时，新标签整页打开会打到 API 并返回 401 JSON。
+    path: '/quote/:stockId',
     name: 'StockDetail',
     component: () => import('../views/stock/StockDetail.vue'),
     props: true,
+  },
+  {
+    path: '/stock/detail/:stockId',
+    redirect: (to) => ({
+      path: `/quote/${to.params.stockId}`,
+      query: to.query,
+    }),
   },
   {
     path: '/forecast/pool',
@@ -47,21 +56,25 @@ const routes = [
     path: '/backtest/list',
     name: 'BacktestList',
     component: () => import('../views/backtest/BacktestList.vue'),
+    meta: { requiresAdmin: true },
   },
   {
     path: '/backtest/run',
     name: 'BacktestRun',
     component: () => import('../views/backtest/BacktestRun.vue'),
+    meta: { requiresAdmin: true },
   },
   {
     path: '/backtest/overview/:id',
     name: 'BacktestOverview',
     component: () => import('../views/backtest/BacktestOverview.vue'),
+    meta: { requiresAdmin: true },
   },
   {
     path: '/backtest/week/:id',
     name: 'BacktestWeek',
     component: () => import('../views/backtest/BacktestWeek.vue'),
+    meta: { requiresAdmin: true },
   },
   {
     path: '/explore',
@@ -89,6 +102,9 @@ router.beforeEach((to) => {
   }
   if (!isLoggedIn()) {
     return { path: '/login', query: { redirect: to.fullPath } }
+  }
+  if (to.meta.requiresAdmin && !isAdmin()) {
+    return { path: '/stock/list' }
   }
   return true
 })

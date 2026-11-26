@@ -65,7 +65,7 @@ function goOverview() {
 }
 
 function goStock(stockId: string) {
-  router.push({ path: `/stock/detail/${stockId}`, query: { from: 'backtest' } })
+  router.push({ path: `/quote/${stockId}`, query: { from: 'backtest' } })
 }
 
 function passTag(ok?: boolean | null) {

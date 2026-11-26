@@ -105,7 +105,7 @@ export interface StrategyItem {
 
 export interface BacktestJob {
   jobId: string
-  status: 'QUEUED' | 'RUNNING' | 'DONE' | 'FAILED' | string
+  status: 'QUEUED' | 'RUNNING' | 'DONE' | 'FAILED' | 'CANCELLED' | string
   strategyId: string
   start: string
   end: string
@@ -135,6 +135,10 @@ export function getBacktestJob(jobId: string) {
 
 export function getBacktestJobs() {
   return api.get<ApiResult<BacktestJob[]>>('/backtest/jobs', { timeout: 15000 })
+}
+
+export function cancelBacktestJob(jobId: string) {
+  return api.post<ApiResult<BacktestJob>>(`/backtest/jobs/${jobId}/cancel`, {}, { timeout: 15000 })
 }
 
 export function getBacktestSummaries() {

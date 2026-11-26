@@ -7,6 +7,7 @@ import {
   runBacktest,
   getBacktestJob,
   getBacktestJobs,
+  cancelBacktestJob,
   type StrategyItem,
   type BacktestJob,
 } from '../../api/backtest'
@@ -24,6 +25,7 @@ const busy = ref(false)
 
 const currentJob = ref<BacktestJob | null>(null)
 const recentJobs = ref<BacktestJob[]>([])
+const cancelling = ref(false)
 let pollTimer: number | null = null
 
 async function loadMeta() {
@@ -72,12 +74,15 @@ function startPoll(jobId: string) {
       const { data: res } = await getBacktestJob(jobId)
       if (res.code !== 200 || !res.data) return
       currentJob.value = res.data
-      if (res.data.status === 'DONE' || res.data.status === 'FAILED') {
+      if (res.data.status === 'DONE' || res.data.status === 'FAILED' || res.data.status === 'CANCELLED') {
         stopPoll()
         busy.value = false
+        cancelling.value = false
         await loadJobs()
         if (res.data.status === 'DONE') {
           ElMessage.success(res.data.message || '回测完成')
+        } else if (res.data.status === 'CANCELLED') {
+          ElMessage.warning(res.data.message || '回测已停止')
         } else {
           ElMessage.error(res.data.error || res.data.message || '回测失败')
         }
@@ -129,16 +134,54 @@ function goList() {
   router.push({ path: '/backtest/list' })
 }
 
+async function handleCancel(jobId?: string) {
+  const id = jobId || currentJob.value?.jobId
+  if (!id) return
+  cancelling.value = true
+  try {
+    const { data: res } = await cancelBacktestJob(id)
+    if (res.code === 200 && res.data) {
+      currentJob.value = res.data
+      if (res.data.status === 'CANCELLED') {
+        stopPoll()
+        busy.value = false
+        ElMessage.warning(res.data.message || '回测已停止')
+        await loadJobs()
+      } else {
+        ElMessage.info('已发送停止请求，等待任务退出…')
+        startPoll(id)
+      }
+    } else {
+      ElMessage.error(res.message || '停止失败')
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.message || e.message || '停止失败')
+  } finally {
+    cancelling.value = false
+  }
+}
+
 function statusType(s?: string) {
   if (s === 'DONE') return 'success'
   if (s === 'FAILED') return 'danger'
+  if (s === 'CANCELLED') return 'info'
   if (s === 'RUNNING') return 'warning'
   return 'info'
+}
+
+function canStop(s?: string) {
+  return s === 'QUEUED' || s === 'RUNNING'
 }
 
 onMounted(async () => {
   await loadMeta()
   await loadJobs()
+  const alive = recentJobs.value.find((j) => j.status === 'RUNNING' || j.status === 'QUEUED')
+  if (alive) {
+    currentJob.value = alive
+    busy.value = true
+    startPoll(alive.jobId)
+  }
 })
 
 onUnmounted(stopPoll)
@@ -207,7 +250,16 @@ onUnmounted(stopPoll)
         </el-descriptions-item>
         <el-descriptions-item label="summaryId">{{ currentJob.summaryId || '-' }}</el-descriptions-item>
       </el-descriptions>
-      <div style="margin-top:12px">
+      <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap">
+        <el-button
+          type="danger"
+          plain
+          :loading="cancelling"
+          :disabled="!canStop(currentJob.status)"
+          @click="handleCancel(currentJob.jobId)"
+        >
+          停止回测
+        </el-button>
         <el-button
           type="primary"
           :disabled="currentJob.status !== 'DONE' || !currentJob.summaryId"
@@ -239,8 +291,17 @@ onUnmounted(stopPoll)
           </template>
         </el-table-column>
         <el-table-column prop="summaryId" label="summaryId" width="100" />
-        <el-table-column label="操作" width="100" fixed="right">
+        <el-table-column label="操作" width="140" fixed="right">
           <template #default="{ row }">
+            <el-button
+              v-if="canStop(row.status)"
+              link
+              type="danger"
+              :loading="cancelling && currentJob?.jobId === row.jobId"
+              @click="handleCancel(row.jobId)"
+            >
+              停止
+            </el-button>
             <el-button
               link
               type="primary"

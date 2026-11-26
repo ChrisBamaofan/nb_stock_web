@@ -90,7 +90,7 @@ async function toggleFavoritesOnly() {
 
 function goDetail(row: ForecastPoolRow) {
   router.push({
-    path: '/stock/detail/' + row.stockId,
+    path: '/quote/' + row.stockId,
     query: { from: 'pool', week: selectedWeek.value },
   })
 }
