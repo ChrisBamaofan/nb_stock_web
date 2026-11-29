@@ -8,14 +8,15 @@ import {
 } from '../../api/stock'
 import {
   getDeskOverview, resetDesk, getDeskIntents, createDeskIntents, allocateDesk,
-  buyDesk, sellDesk, getDeskMonitor, getDeskEquityCurve, markDeskEquity, getDeskFills,
-  getDeskTunnel, enterDeskTunnel, jumpDeskTunnelAnchor, exitDeskTunnel,
+  sellDesk, getDeskMonitor, getDeskEquityCurve, markDeskEquity, getDeskFills,
+  getDeskTunnel, enterDeskTunnel, jumpDeskTunnelNextFriday, exitDeskTunnel,
 } from '../../api/desk'
 import * as echarts from 'echarts/core'
 import { LineChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import VChart from 'vue-echarts'
+import KlineHoverPreview from '../../components/KlineHoverPreview.vue'
 
 echarts.use([LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
 
@@ -30,6 +31,57 @@ interface DeskPoolRow extends ForecastPoolRow {
 }
 const poolRows = ref<DeskPoolRow[]>([])
 const poolLoading = ref(false)
+const HIDDEN_POOL_KEY = 'nb_desk_hidden_pool'
+const hiddenByWeek = ref<Record<string, string[]>>(readHiddenPool())
+const showHidden = ref(false)
+
+function readHiddenPool(): Record<string, string[]> {
+  try {
+    const raw = localStorage.getItem(HIDDEN_POOL_KEY)
+    const parsed = raw ? JSON.parse(raw) : {}
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function hiddenIdsOf(week: string) {
+  return hiddenByWeek.value[week] || []
+}
+
+function saveHiddenPool() {
+  localStorage.setItem(HIDDEN_POOL_KEY, JSON.stringify(hiddenByWeek.value))
+}
+
+const hiddenCount = computed(() => hiddenIdsOf(selectedWeek.value).length)
+
+const displayedPoolRows = computed(() => {
+  if (showHidden.value) return poolRows.value
+  const hidden = new Set(hiddenIdsOf(selectedWeek.value))
+  return poolRows.value.filter((r) => !hidden.has(r.stockId))
+})
+
+function sortByStockName(a: DeskPoolRow, b: DeskPoolRow) {
+  return String(a.stockName || a.stockId || '').localeCompare(String(b.stockName || b.stockId || ''), 'zh-CN')
+}
+
+function sortByIndustry(a: DeskPoolRow, b: DeskPoolRow) {
+  return String(a.industry || '').localeCompare(String(b.industry || ''), 'zh-CN')
+}
+
+function togglePoolHide(row: DeskPoolRow) {
+  const week = selectedWeek.value
+  if (!week || !row.stockId) return
+  const cur = hiddenIdsOf(week)
+  const hiding = !cur.includes(row.stockId)
+  const next = hiding ? [...cur, row.stockId] : cur.filter((id) => id !== row.stockId)
+  hiddenByWeek.value = { ...hiddenByWeek.value, [week]: next }
+  saveHiddenPool()
+  if (hiding) {
+    selectedIds.value = selectedIds.value.filter((id) => id !== row.stockId)
+    poolTableRef.value?.toggleRowSelection(row, false)
+  }
+}
 const selectedIds = ref<string[]>([])
 const poolTableRef = ref<{ toggleRowSelection: (row: DeskPoolRow, selected?: boolean) => void } | null>(null)
 const favoriteMap = ref<Map<string, StockRecommend>>(new Map())
@@ -91,27 +143,6 @@ const asOfDow = computed(() => {
   return d ? d.getDay() : -1
 })
 const isSimFriday = computed(() => asOfDow.value === 5)
-const isSimMonday = computed(() => asOfDow.value === 1)
-
-/** 隧道日内操作引导（周五双判 / 周一推进） */
-const dayGuide = computed(() => {
-  if (!tunnelActive.value) return null
-  if (isSimFriday.value) {
-    return {
-      kind: 'friday' as const,
-      title: '今日周五 · 双判日',
-      text: '① 看右侧持仓距 MA20，决定是否卖出  ② 在左侧股票池选股并生成意向',
-    }
-  }
-  if (isSimMonday.value) {
-    return {
-      kind: 'monday' as const,
-      title: '今日周一 · 开盘日',
-      text: '有意向可「按开盘买入」；本周评估请点「跳到周五」',
-    }
-  }
-  return null
-})
 
 /** 隧道模式下只展示 ≤ 模拟当前日 的股票池周 */
 const visibleWeeks = computed(() => {
@@ -235,7 +266,7 @@ async function refreshDesk() {
       riskMessages.value = mon.data.data?.risk?.messages || []
     }
     if (eq.data.code === 200) equityPoints.value = eq.data.data || []
-    if (fl.data.code === 200) fills.value = fl.data.data || []
+    if (fl.data.code === 200) fills.value = withBuyCost(fl.data.data || [])
     if (it.data.code === 200) {
       intents.value = it.data.data || []
     }
@@ -294,24 +325,28 @@ async function handleEnterTunnel() {
   }
 }
 
-async function handleJumpAnchor(anchor: 'friday' | 'monday') {
+/** 跳到下周五：有 ALLOCATED 意向则先开盘买入，再推进模拟日并刷新股票池 */
+async function handleJumpNextFriday() {
+  if (!tunnelActive.value) return ElMessage.warning('请先进入时光隧道')
   busy.value = true
   try {
-    const { data: res } = await jumpDeskTunnelAnchor(anchor)
+    const { data: res } = await jumpDeskTunnelNextFriday(selectedWeek.value || undefined)
     if (res.code !== 200) {
       ElMessage.error(res.message || '跳转失败')
       return
     }
     if (res.data?.tunnel) tunnel.value = res.data.tunnel
     const asOf = res.data?.tunnel?.asOfDate || ''
-    // 优先按模拟日对齐股票池周；suggestedWeek 作补充
     const suggested = res.data?.suggestedWeek as string | undefined
     const synced = await syncPoolWeekToAsOf(suggested || asOf, { reloadPool: true })
     if (!synced && asOf) await syncPoolWeekToAsOf(asOf, { reloadPool: true })
+    const bought = !!res.data?.bought
+    const fillN = Array.isArray(res.data?.fills) ? res.data.fills.length : 0
+    const td = res.data?.tradeDate || ''
     ElMessage.success(
-      anchor === 'friday'
-        ? `已到周五收盘日 ${asOf}，股票池 ${selectedWeek.value || '-'}，可评估是否卖出`
-        : `已到下周一 ${asOf}，股票池 ${selectedWeek.value || '-'}，可对已生成意向执行开盘买入`,
+      bought
+        ? `已按开盘买入 ${fillN} 笔（成交日 ${td}），并跳到下周五 ${asOf}，股票池 ${selectedWeek.value || '-'}`
+        : `已跳到下周五 ${asOf}，股票池 ${selectedWeek.value || '-'}（本周无已分配意向，未买入）`,
     )
     await refreshDesk()
   } catch (e: any) {
@@ -353,84 +388,36 @@ function autoWeightHint(n: number) {
   return `已选 ${n} 只：等权均分 100% 资金`
 }
 
-/** 生成意向并按规则自动分配仓位 */
+/** 勾选股票后生成意向并立刻按规则分配仓位（原先「重算仓位」已并入） */
 async function handleCreateIntents() {
   if (!selectedWeek.value) return ElMessage.warning('请选择周')
-  if (!selectedIds.value.length) return ElMessage.warning('请先勾选股票')
+  const openIntents = intents.value.filter((i) => i.status === 'DRAFT' || i.status === 'ALLOCATED')
+  if (!selectedIds.value.length && !openIntents.length) {
+    return ElMessage.warning('请先勾选股票')
+  }
   busy.value = true
   try {
-    const items = selectedPoolRows.value.map((r) => ({
-      stockId: r.stockId,
-      stockName: r.stockName || r.stockId,
-    }))
-    const { data: res } = await createDeskIntents(selectedWeek.value, items)
-    if (res.code !== 200) {
-      ElMessage.error(res.message || '生成意向失败')
-      return
+    if (selectedIds.value.length) {
+      const items = selectedPoolRows.value.map((r) => ({
+        stockId: r.stockId,
+        stockName: r.stockName || r.stockId,
+      }))
+      const { data: res } = await createDeskIntents(selectedWeek.value, items)
+      if (res.code !== 200) {
+        ElMessage.error(res.message || '生成意向失败')
+        return
+      }
     }
     const { data: alloc } = await allocateDesk(selectedWeek.value, {})
     if (alloc.code === 200) {
-      ElMessage.success(`意向已生成并分配仓位。${autoWeightHint(items.length)}`)
+      const n = (alloc.data || []).filter((i: any) => i.status === 'ALLOCATED' || i.status === 'DRAFT').length
+        || selectedIds.value.length
+      ElMessage.success(`意向已生成并分配仓位。${autoWeightHint(n)}`)
       intents.value = alloc.data || []
       await refreshDesk()
     } else {
-      intents.value = res.data || []
-      ElMessage.error(alloc.message || '自动分配仓位失败')
+      ElMessage.error(alloc.message || '分配仓位失败')
     }
-  } catch (e: any) {
-    ElMessage.error(e?.response?.data?.message || e.message || String(e))
-  } finally {
-    busy.value = false
-  }
-}
-
-async function handleAllocate() {
-  if (!selectedWeek.value) return ElMessage.warning('请选择周')
-  busy.value = true
-  try {
-    const draftOrAlloc = intents.value.filter((i) => i.status === 'DRAFT' || i.status === 'ALLOCATED')
-    if (!draftOrAlloc.length && selectedIds.value.length) {
-      await handleCreateIntents()
-      return
-    }
-    const { data: res } = await allocateDesk(selectedWeek.value, {})
-    if (res.code === 200) {
-      const n = (res.data || []).filter((i: any) => i.status === 'ALLOCATED' || i.status === 'DRAFT').length
-        || (res.data || []).length
-      ElMessage.success(`仓位已按规则重算。${autoWeightHint(n)}`)
-      intents.value = res.data || []
-      await refreshDesk()
-    } else ElMessage.error(res.message || '失败')
-  } catch (e: any) {
-    ElMessage.error(e?.response?.data?.message || e.message || String(e))
-  } finally {
-    busy.value = false
-  }
-}
-
-async function handleBuy() {
-  if (!selectedWeek.value) return ElMessage.warning('请选择周')
-  busy.value = true
-  try {
-    // 不再先调 jump-anchor：后端买入时会自动推进模拟日并成交，避免双重重建权益抢锁卡死
-    const { data: res } = await buyDesk(selectedWeek.value)
-    if (res.code === 200) {
-      const td = res.data?.tradeDate || ''
-      const advanced = res.data?.tunnelAutoAdvanced || res.data?.tunnelAsOfDate
-      if (res.data?.tunnelAsOfDate) {
-        tunnel.value = {
-          ...tunnel.value,
-          active: true,
-          asOfDate: String(res.data.tunnelAsOfDate).substring(0, 10),
-        }
-      }
-      ElMessage.success(
-        advanced
-          ? `已自动跳到 ${res.data?.tunnelAsOfDate || td} 并按开盘买入（成交日 ${td}）`
-          : `买入落账完成（成交日 ${td}）`,
-      )
-      await refreshDesk()
-    } else ElMessage.error(res.message || '失败')
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.message || e.message || String(e))
   } finally {
@@ -537,7 +524,7 @@ function onPoolSelect(rows: ForecastPoolRow[]) {
 /** 点击整行切换勾选，避免只点小复选框 */
 function onPoolRowClick(row: DeskPoolRow, _column: unknown, event: Event) {
   const t = event?.target as HTMLElement | null
-  if (t?.closest?.('.el-checkbox, .el-checkbox__input, input[type="checkbox"], .pool-detail-link')) return
+  if (t?.closest?.('.el-checkbox, .el-checkbox__input, input[type="checkbox"], .pool-detail-link, .pool-hide-btn')) return
   poolTableRef.value?.toggleRowSelection(row)
 }
 
@@ -572,6 +559,46 @@ function shortAlert(alert: string) {
   return '持有'
 }
 
+/** 按成交时间回放持仓，给出每一笔成交时的买入成本。买入行是成交价，卖出行是卖出前的持仓均价。 */
+function withBuyCost(rows: any[]) {
+  const ordered = [...rows].sort((a, b) => {
+    const byDate = String(a.tradeDate || '').localeCompare(String(b.tradeDate || ''))
+    if (byDate !== 0) return byDate
+    return Number(a.id || 0) - Number(b.id || 0)
+  })
+  const book = new Map<string, { shares: number; costAmt: number }>()
+  const costById = new Map<string, number | null>()
+  for (const f of ordered) {
+    const sid = String(f.stockId)
+    const st = book.get(sid) || { shares: 0, costAmt: 0 }
+    const sh = Number(f.shares) || 0
+    const px = Number(f.price) || 0
+    const key = String(f.id ?? `${f.tradeDate}|${f.direction}|${sid}|${sh}|${px}`)
+    if (f.direction === 'BUY') {
+      costById.set(key, px)
+      st.costAmt += px * sh
+      st.shares += sh
+    } else {
+      const avg = st.shares > 0 ? st.costAmt / st.shares : null
+      costById.set(key, avg)
+      if (avg != null && st.shares > 0) {
+        const sell = Math.min(sh, st.shares)
+        st.costAmt -= avg * sell
+        st.shares -= sell
+        if (st.shares <= 0) {
+          st.shares = 0
+          st.costAmt = 0
+        }
+      }
+    }
+    book.set(sid, st)
+  }
+  return rows.map((r) => {
+    const key = String(r.id ?? `${r.tradeDate}|${r.direction}|${r.stockId}|${r.shares}|${r.price}`)
+    return { ...r, buyCost: costById.has(key) ? costById.get(key) : null }
+  })
+}
+
 function fmt(n: any, d = 2) {
   if (n == null || n === '') return '-'
   const x = Number(n)
@@ -580,6 +607,7 @@ function fmt(n: any, d = 2) {
 
 watch(selectedWeek, async (w, prev) => {
   if (!w || w === prev) return
+  showHidden.value = false
   await loadPool()
   await refreshDesk()
 })
@@ -605,90 +633,60 @@ onUnmounted(() => {
 <template>
   <div v-loading="busy" class="trade-desk" :class="{ 'trade-desk--tunnel': tunnelActive }">
     <div v-if="tunnelActive" class="tunnel-veil" aria-hidden="true" />
-    <div class="desk-head">
-      <div style="flex:1" />
-      <el-button class="btn-tone" @click="handleMark">刷新权益点</el-button>
-      <el-button class="btn-tone btn-tone--warn" @click="handleReset">重置模拟盘</el-button>
-    </div>
-
-    <el-card shadow="never" class="tunnel-panel" :class="{ 'tunnel-panel--active': tunnelActive }">
-      <div class="tunnel-toolbar">
-        <span class="tunnel-label">{{ tunnelActive ? '时光隧道已开启' : '时光隧道' }}</span>
-        <el-date-picker
-          v-model="tunnelStartInput"
-          type="date"
-          value-format="YYYY-MM-DD"
-          placeholder="历史开始日"
-          style="width:160px"
-          :disabled="tunnelActive"
-        />
-        <el-button class="btn-tone btn-tone--accent" :disabled="tunnelActive" @click="handleEnterTunnel">进入时光隧道</el-button>
-        <el-button
-          v-if="tunnelActive"
-          class="btn-tone"
-          :class="isSimMonday ? 'btn-guide btn-guide--friday-jump' : 'btn-tone--accent'"
-          :disabled="!tunnelActive"
-          @click="handleJumpAnchor('friday')"
-        >跳到周五</el-button>
-        <el-button
-          v-if="tunnelActive"
-          class="btn-tone btn-tone--solid"
-          :disabled="!tunnelActive"
-          @click="handleJumpAnchor('monday')"
-        >跳到下周一</el-button>
-        <el-button class="btn-tone btn-tone--warn" :disabled="!tunnelActive" @click="handleExitTunnel">退出隧道</el-button>
-      </div>
-      <div v-if="dayGuide" class="day-guide" :class="'day-guide--' + dayGuide.kind">
-        <strong>{{ dayGuide.title }}</strong>
-        <span>{{ dayGuide.text }}</span>
-      </div>
-    </el-card>
-
-    <el-row :gutter="12" style="margin-bottom:12px">
-      <el-col :xs="24" :sm="6">
-        <el-card shadow="never" class="metric-card">
-          <div class="metric-label">{{ tunnelActive ? '模拟当前日' : '累计收益率' }}</div>
-          <template v-if="tunnelActive">
-            <div class="metric-value metric-value--date">
-              {{ String(asOfLabel).substring(0, 10) }}
-              <span v-if="asOfWeekday" class="metric-weekday">{{ asOfWeekday }}</span>
-            </div>
-            <div v-if="asOfMetricSub" class="metric-sub">{{ asOfMetricSub }}</div>
-          </template>
-          <div v-else class="metric-value" :class="Number(overview?.returnPct) >= 0 ? 'num-up' : 'num-down'">
-            {{ fmt(overview?.returnPct) }}%
-          </div>
-        </el-card>
-      </el-col>
-      <el-col :xs="24" :sm="6">
-        <el-card shadow="never" class="metric-card">
-          <div class="metric-label">可用现金</div>
-          <div class="metric-value">{{ fmt(overview?.cash) }}</div>
-        </el-card>
-      </el-col>
-      <el-col :xs="24" :sm="6">
-        <el-card shadow="never" class="metric-card">
-          <div class="metric-label">持仓市值</div>
-          <div class="metric-value">{{ fmt(overview?.marketValue) }}</div>
-        </el-card>
-      </el-col>
-      <el-col :xs="24" :sm="6">
-        <el-card shadow="never" class="metric-card">
-          <div class="metric-label">总资产</div>
-          <div class="metric-value">{{ fmt(overview?.totalAsset) }}</div>
-        </el-card>
-      </el-col>
-    </el-row>
-    <el-row v-if="tunnelActive" :gutter="12" style="margin-bottom:12px">
-      <el-col :span="24">
-        <el-card shadow="never" class="metric-card metric-card--inline">
-          <span class="metric-label">累计收益率</span>
-          <span class="metric-value metric-value--inline" :class="Number(overview?.returnPct) >= 0 ? 'num-up' : 'num-down'">
-            {{ fmt(overview?.returnPct) }}%
+    <div class="desk-bar" :class="{ 'desk-bar--tunnel': tunnelActive }">
+      <div class="desk-bar-main">
+        <template v-if="!tunnelActive">
+          <span class="tunnel-label">时光隧道</span>
+          <el-date-picker
+            v-model="tunnelStartInput"
+            type="date"
+            value-format="YYYY-MM-DD"
+            placeholder="历史开始日"
+            style="width:148px"
+          />
+          <el-button class="btn-tone btn-tone--accent" @click="handleEnterTunnel">进入时光隧道</el-button>
+        </template>
+        <div class="metric-strip">
+      <template v-if="tunnelActive">
+        <span class="metric-pair">
+          <span class="metric-label">模拟日</span>
+          <span class="metric-value">
+            {{ String(asOfLabel).substring(0, 10) }}
+            <span v-if="asOfWeekday" class="metric-weekday">{{ asOfWeekday }}</span>
           </span>
-        </el-card>
-      </el-col>
-    </el-row>
+          <span v-if="asOfMetricSub" class="metric-sub">{{ asOfMetricSub }}</span>
+        </span>
+        <span class="metric-sep" aria-hidden="true" />
+      </template>
+      <span class="metric-pair">
+        <span class="metric-label">现金</span>
+        <span class="metric-value">{{ fmt(overview?.cash) }}</span>
+      </span>
+      <span class="metric-sep" aria-hidden="true" />
+      <span class="metric-pair">
+        <span class="metric-label">市值</span>
+        <span class="metric-value">{{ fmt(overview?.marketValue) }}</span>
+      </span>
+      <span class="metric-sep" aria-hidden="true" />
+      <span class="metric-pair">
+        <span class="metric-label">总资产</span>
+        <span class="metric-value">{{ fmt(overview?.totalAsset) }}</span>
+      </span>
+      <span class="metric-sep" aria-hidden="true" />
+      <span class="metric-pair">
+        <span class="metric-label">累计收益</span>
+        <span class="metric-value" :class="Number(overview?.returnPct) >= 0 ? 'num-up' : 'num-down'">
+          {{ fmt(overview?.returnPct) }}%
+        </span>
+      </span>
+        </div>
+      </div>
+      <div class="desk-bar-rare">
+        <button type="button" class="btn-rare" @click="handleMark">刷新权益点</button>
+        <button type="button" class="btn-rare" @click="handleReset">重置模拟盘</button>
+        <button v-if="tunnelActive" type="button" class="btn-rare btn-rare--warn" @click="handleExitTunnel">退出隧道</button>
+      </div>
+    </div>
 
     <el-row :gutter="12">
       <el-col :xs="24" :lg="12">
@@ -701,11 +699,13 @@ onUnmounted(() => {
           <template #header>
             <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap">
               <span>本周股票池</span>
-              <span v-if="isSimFriday" class="guide-badge">周五选股</span>
               <el-select v-model="selectedWeek" placeholder="选择周" style="width:160px" filterable>
                 <el-option v-for="w in visibleWeeks" :key="w" :label="w" :value="w" />
               </el-select>
               <el-button size="small" @click="loadFavorites().then(loadPool)">刷新列表</el-button>
+              <el-button size="small" :type="showHidden ? 'warning' : 'default'" @click="showHidden = !showHidden">
+                {{ showHidden ? '收起隐藏' : '显示隐藏' }}{{ !showHidden && hiddenCount ? ` ${hiddenCount}` : '' }}
+              </el-button>
             </div>
           </template>
 
@@ -713,7 +713,8 @@ onUnmounted(() => {
             ref="poolTableRef"
             class="pool-table"
             v-loading="poolLoading"
-            :data="poolRows"
+            :data="displayedPoolRows"
+            empty-text="暂无数据"
             height="320"
             size="small"
             highlight-current-row
@@ -722,22 +723,32 @@ onUnmounted(() => {
           >
             <el-table-column type="selection" width="48" />
             <el-table-column prop="stockId" label="代码" width="80" />
-            <el-table-column prop="stockName" label="名称" min-width="90">
+            <el-table-column prop="stockName" label="名称" min-width="90" sortable :sort-method="sortByStockName">
               <template #default="{ row }">
                 <span>{{ row.stockName || row.stockId }}</span>
                 <span v-if="row.favorited" class="fav-mark">收藏</span>
               </template>
             </el-table-column>
-            <el-table-column prop="industry" label="行业" min-width="80" />
+            <el-table-column prop="industry" label="行业" min-width="88" sortable :sort-method="sortByIndustry" />
             <el-table-column label="详情" width="64" align="center">
               <template #default="{ row }">
-                <button type="button" class="text-action pool-detail-link" @click.stop="goPoolDetail(row)">详情</button>
+                <KlineHoverPreview
+                  :stock-id="row.stockId"
+                  :stock-name="row.stockName"
+                  :as-of="tunnelActive ? asOfLabel : ''"
+                  @open="goPoolDetail(row)"
+                />
               </template>
             </el-table-column>
-            <el-table-column label="趋势指数" width="130">
+            <el-table-column label="趋势指数" width="168">
               <template #default="{ row }">
-                <el-rate v-if="row.favorited" :model-value="row.recommendStar || 0" disabled :max="5" />
-                <span v-else class="num-muted">-</span>
+                <div class="trend-cell">
+                  <el-rate v-if="row.favorited" :model-value="row.recommendStar || 0" disabled :max="5" />
+                  <span v-else class="num-muted">-</span>
+                  <button type="button" class="text-action pool-hide-btn" @click.stop="togglePoolHide(row)">
+                    {{ hiddenIdsOf(selectedWeek).includes(row.stockId) ? '取消隐藏' : '隐藏' }}
+                  </button>
+                </div>
               </template>
             </el-table-column>
           </el-table>
@@ -748,12 +759,11 @@ onUnmounted(() => {
               :class="{ 'btn-guide btn-guide--intent': isSimFriday }"
               @click="handleCreateIntents"
             >生成意向</el-button>
-            <el-button class="btn-tone" @click="handleAllocate">重算仓位</el-button>
             <el-button
+              v-if="tunnelActive"
               class="btn-tone btn-tone--solid"
-              :class="{ 'btn-guide btn-guide--buy': isSimMonday }"
-              @click="handleBuy"
-            >按开盘买入</el-button>
+              @click="handleJumpNextFriday"
+            >跳到下周五</el-button>
           </div>
 
           <el-divider content-position="left">本周意向明细</el-divider>
@@ -789,18 +799,17 @@ onUnmounted(() => {
           <template #header>
             <div class="panel-head-row">
               <span>持仓与风险监控</span>
-              <span v-if="isSimFriday" class="guide-badge guide-badge--sell">周五看 MA20 · 决定卖出</span>
             </div>
           </template>
           <el-table
             class="monitor-table"
-            :class="{ 'monitor-table--friday': isSimFriday }"
             :data="monitorRows"
             size="small"
             max-height="320"
             style="width: 100%"
           >
             <el-table-column prop="stockId" label="代码" min-width="62" />
+            <el-table-column prop="stockName" label="名称" min-width="72" show-overflow-tooltip />
             <el-table-column prop="shares" label="股数" min-width="48" />
             <el-table-column label="成本" min-width="56">
               <template #default="{ row }">{{ fmt(row.costPrice) }}</template>
@@ -811,11 +820,9 @@ onUnmounted(() => {
             <el-table-column label="信号" min-width="56">
               <template #default="{ row }">{{ row.signalPrice == null ? '-' : fmt(row.signalPrice) }}</template>
             </el-table-column>
-            <el-table-column label="距MA20" min-width="72" class-name="col-ma20">
+            <el-table-column label="距MA20" min-width="72">
               <template #default="{ row }">
-                <span class="ma20-cell" :class="{ 'ma20-cell--focus': isSimFriday }">
-                  {{ row.distToMa20Pct == null ? '-' : fmt(row.distToMa20Pct) + '%' }}
-                </span>
+                {{ row.distToMa20Pct == null ? '-' : fmt(row.distToMa20Pct) + '%' }}
               </template>
             </el-table-column>
             <el-table-column label="盈亏%" min-width="56">
@@ -861,6 +868,9 @@ onUnmounted(() => {
         <el-table-column prop="direction" label="方向" width="70" />
         <el-table-column prop="stockId" label="代码" width="80" />
         <el-table-column prop="stockName" label="名称" min-width="90" />
+        <el-table-column label="买入成本" width="90">
+          <template #default="{ row }">{{ row.buyCost == null ? '-' : fmt(row.buyCost, 3) }}</template>
+        </el-table-column>
         <el-table-column prop="price" label="价格" width="90">
           <template #default="{ row }">{{ fmt(row.price, 3) }}</template>
         </el-table-column>
@@ -925,6 +935,7 @@ onUnmounted(() => {
   --el-table-border-color: var(--line);
   --el-table-header-bg-color: rgba(210, 170, 110, 0.22);
   --el-table-row-hover-bg-color: rgba(180, 120, 60, 0.1);
+  --el-table-current-row-bg-color: rgba(180, 120, 60, 0.16);
 }
 .trade-desk :deep(.el-divider__text) {
   color: var(--ink-soft);
@@ -934,46 +945,57 @@ onUnmounted(() => {
 .trade-desk :deep(.el-empty__description p) {
   color: var(--ink-mute);
 }
-.metric-card {
-  --el-card-padding: 14px 16px;
+.metric-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 2px;
+  margin-bottom: 0;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--panel);
+  width: fit-content;
+  max-width: 100%;
+}
+.metric-pair {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+.metric-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--line);
+  flex: 0 0 auto;
 }
 .metric-label {
   color: var(--ink-soft);
   font-size: 12px;
-  margin-bottom: 6px;
+  line-height: 1.2;
+  margin: 0;
 }
 .metric-value {
-  font-size: 20px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--ink);
-  letter-spacing: 0.02em;
+  letter-spacing: 0.01em;
   font-variant-numeric: tabular-nums;
-}
-.metric-value--date {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 8px;
-  font-size: 18px;
+  line-height: 1.2;
 }
 .metric-weekday {
-  font-size: 15px;
+  margin-left: 2px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--accent, #8b6914);
 }
 .metric-sub {
-  margin-top: 4px;
-  font-size: 12px;
+  font-size: 11px;
   color: var(--ink-soft);
-  letter-spacing: 0.02em;
-}
-.metric-card--inline {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-}
-.metric-value--inline {
-  font-size: 16px;
+  line-height: 1.2;
 }
 .num-up { color: var(--up); font-weight: 600; }
 .num-down { color: var(--down); font-weight: 600; }
@@ -1053,29 +1075,6 @@ onUnmounted(() => {
   --el-button-hover-border-color: #8b4513;
   --el-button-hover-text-color: #5a3214;
 }
-.day-guide {
-  margin-top: 10px;
-  padding: 8px 12px;
-  border-radius: 6px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 14px;
-  align-items: baseline;
-  font-size: 13px;
-}
-.day-guide strong {
-  font-weight: 700;
-}
-.day-guide--friday {
-  background: rgba(232, 72, 72, 0.12);
-  border: 1px solid rgba(232, 72, 72, 0.45);
-  color: #8a3030;
-}
-.day-guide--monday {
-  background: rgba(212, 168, 75, 0.12);
-  border: 1px solid rgba(212, 168, 75, 0.4);
-  color: #6a5210;
-}
 .guide-badge {
   font-size: 12px;
   font-weight: 600;
@@ -1130,17 +1129,6 @@ onUnmounted(() => {
   --el-button-hover-border-color: #3d9a6a !important;
   --el-button-hover-text-color: #fff !important;
 }
-.ma20-cell--focus {
-  font-weight: 700;
-  color: #e84848;
-  padding: 1px 4px;
-  border-radius: 2px;
-  background: rgba(232, 72, 72, 0.16);
-}
-.monitor-table--friday :deep(th.col-ma20),
-.monitor-table--friday :deep(td.col-ma20) {
-  background: rgba(232, 72, 72, 0.12) !important;
-}
 .text-action--sell-guide {
   color: #e84848 !important;
   font-weight: 700;
@@ -1149,6 +1137,12 @@ onUnmounted(() => {
 @keyframes guide-pulse {
   0%, 100% { box-shadow: 0 0 0 0 rgba(232, 72, 72, 0.55); }
   50% { box-shadow: 0 0 0 7px rgba(232, 72, 72, 0); }
+}
+.trend-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
 }
 .pool-table :deep(.el-table__body tr) {
   cursor: pointer;
@@ -1168,23 +1162,49 @@ onUnmounted(() => {
   line-height: 1.3;
   white-space: nowrap;
 }
-.desk-head {
+.desk-bar {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
-.tunnel-toolbar {
+.desk-bar-main {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
+}
+.desk-bar-rare {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+.btn-jump {
+  min-width: 132px;
+  font-weight: 700 !important;
+}
+.btn-rare {
+  border: none;
+  background: transparent;
+  color: var(--ink-mute);
+  cursor: pointer;
+  padding: 4px 8px;
+  font-size: 12px;
+  font-family: inherit;
+}
+.btn-rare:hover {
+  color: var(--ink);
+}
+.btn-rare--warn:hover {
+  color: var(--down, #c43c3c);
 }
 .tunnel-label {
   font-weight: 600;
   color: var(--ink);
-  font-size: 14px;
+  font-size: 13px;
 }
 .tunnel-veil {
   pointer-events: none;
@@ -1243,6 +1263,7 @@ onUnmounted(() => {
   --el-table-tr-bg-color: transparent;
   --el-table-header-bg-color: rgba(212, 168, 75, 0.1);
   --el-table-row-hover-bg-color: rgba(232, 72, 72, 0.08);
+  --el-table-current-row-bg-color: rgba(212, 168, 75, 0.18);
   --el-table-text-color: var(--ink);
   --el-table-header-text-color: var(--ink-soft);
   --el-table-border-color: var(--line);
@@ -1289,19 +1310,6 @@ onUnmounted(() => {
   --el-button-border-color: #8a5048;
   --el-button-text-color: #e8a090;
 }
-.trade-desk--tunnel .day-guide--friday {
-  background: rgba(232, 72, 72, 0.18);
-  border-color: #e84848;
-  color: #ffc8c0;
-}
-.trade-desk--tunnel .day-guide--friday strong {
-  color: #ff6b5a;
-}
-.trade-desk--tunnel .day-guide--monday {
-  background: rgba(212, 168, 75, 0.14);
-  border-color: #d4a84b;
-  color: #e8d9a8;
-}
 .trade-desk--tunnel .guide-badge {
   background: rgba(232, 72, 72, 0.25);
   color: #ff8a7a;
@@ -1312,10 +1320,6 @@ onUnmounted(() => {
   background: #2a1c1a !important;
   border-color: #e84848 !important;
   box-shadow: 0 0 0 3px rgba(232, 72, 72, 0.28), 0 0 24px rgba(232, 72, 72, 0.18) !important;
-}
-.trade-desk--tunnel .ma20-cell--focus {
-  color: #ff6b5a;
-  background: rgba(232, 72, 72, 0.22);
 }
 .trade-desk--tunnel .text-action {
   color: #d4a84b;

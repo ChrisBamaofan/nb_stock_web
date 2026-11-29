@@ -69,8 +69,13 @@ export function advanceDeskTunnel(days = 1, account?: string) {
   return api.post<ApiResult<any>>('/desk/tunnel/advance', { days, account })
 }
 
-export function jumpDeskTunnelAnchor(anchor: 'friday' | 'monday', account?: string) {
+export function jumpDeskTunnelAnchor(anchor: 'friday' | 'monday' | 'next_friday', account?: string) {
   return api.post<ApiResult<any>>('/desk/tunnel/jump-anchor', { anchor, account })
+}
+
+/** 跳到下周五：有已分配意向则先开盘买入，再推进模拟日并切换股票池 */
+export function jumpDeskTunnelNextFriday(week?: string, account?: string) {
+  return api.post<ApiResult<any>>('/desk/tunnel/jump-next-friday', { week, account })
 }
 
 export function jumpDeskTunnelWeek(week: string, account?: string) {
